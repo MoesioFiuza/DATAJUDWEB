@@ -110,6 +110,31 @@ public class JobRepository : IJobRepository
             .ToListAsync();
     }
 
+    public async Task<int> RequeueOrphanProcessandoApiJsonJobsAsync(IReadOnlyCollection<string> inFlightJobIds)
+    {
+        var inFlight = inFlightJobIds ?? Array.Empty<string>();
+        var orfaos = await _context.Jobs
+            .Where(j =>
+                j.JobKind == DataJudJobKind.ApiJson &&
+                j.Status == DataJudJobStatus.Processando &&
+                !inFlight.Contains(j.Id))
+            .ToListAsync();
+
+        if (orfaos.Count == 0)
+            return 0;
+
+        foreach (var job in orfaos)
+        {
+            job.Status = DataJudJobStatus.Pendente;
+            job.StartedAt = null;
+            job.ProcessosProcessados = 0;
+            job.ErrorMessage = null;
+        }
+
+        await _context.SaveChangesAsync();
+        return orfaos.Count;
+    }
+
     public async Task<IEnumerable<DataJudJob>> GetByStatusAsync(string status)
     {
         return await _context.Jobs

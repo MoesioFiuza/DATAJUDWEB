@@ -12,6 +12,7 @@ public interface IJobRepository
     Task<int> CountByUserIdAsync(int userId);
     Task<IEnumerable<DataJudJob>> GetPendingJobsAsync();
     Task<IEnumerable<DataJudJob>> GetPendingApiJsonJobsAsync();
+    Task<int> RequeueOrphanProcessandoApiJsonJobsAsync(IReadOnlyCollection<string> inFlightJobIds);
     Task<IEnumerable<DataJudJob>> GetByStatusAsync(string status);
     Task<JobStatistics> GetUserStatisticsAsync(int userId);
 }

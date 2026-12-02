@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using DataWeb.Domain.Entities;
 using DataWeb.Infrastructure.Repositories;
 using DataWeb.Models;
 using DataWeb.Parsers;
+using Microsoft.Extensions.Options;
 
 namespace DataWeb.Services;
 
@@ -10,6 +12,7 @@ public class ApiJsonJobBackgroundService : BackgroundService
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<ApiJsonJobBackgroundService> _logger;
     private readonly SemaphoreSlim _semaphore;
+    private readonly ConcurrentDictionary<string, byte> _emAndamento = new();
 
     public ApiJsonJobBackgroundService(
         IServiceProvider serviceProvider,
@@ -19,15 +22,18 @@ public class ApiJsonJobBackgroundService : BackgroundService
         _serviceProvider = serviceProvider;
         _logger = logger;
         var maxConcorrencia = configuration.GetValue<int>("Processamento:MaxConcorrencia", 2);
-        _semaphore = new SemaphoreSlim(maxConcorrencia);
+        _semaphore = new SemaphoreSlim(Math.Max(1, maxConcorrencia));
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        await RecuperarJobsOrfaosAsync(stoppingToken);
+
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
+                await RecuperarJobsOrfaosAsync(stoppingToken);
                 await ProcessarProximoJobAsync(stoppingToken);
                 await Task.Delay(TimeSpan.FromSeconds(3), stoppingToken);
             }
@@ -43,26 +49,57 @@ public class ApiJsonJobBackgroundService : BackgroundService
         }
     }
 
-    private async Task ProcessarProximoJobAsync(CancellationToken ct)
+    private async Task RecuperarJobsOrfaosAsync(CancellationToken ct)
     {
         using var scope = _serviceProvider.CreateScope();
         var repository = scope.ServiceProvider.GetRequiredService<IJobRepository>();
-        var pending = await repository.GetPendingApiJsonJobsAsync();
-        var job = pending.FirstOrDefault();
-        if (job == null) return;
-
-        await _semaphore.WaitAsync(ct);
-        _ = Task.Run(async () =>
+        var reenfileirados = await repository.RequeueOrphanProcessandoApiJsonJobsAsync(_emAndamento.Keys.ToList());
+        if (reenfileirados > 0)
         {
-            try
+            _logger.LogWarning(
+                "Reenfileirados {Count} job(s) JSON órfãos em processando (sem worker ativo)",
+                reenfileirados);
+        }
+    }
+
+    private async Task ProcessarProximoJobAsync(CancellationToken ct)
+    {
+        if (!await _semaphore.WaitAsync(0, ct))
+            return;
+
+        var claimed = false;
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var repository = scope.ServiceProvider.GetRequiredService<IJobRepository>();
+            var pending = await repository.GetPendingApiJsonJobsAsync();
+            var job = pending.FirstOrDefault(j => !_emAndamento.ContainsKey(j.Id));
+            if (job == null)
+                return;
+
+            if (!_emAndamento.TryAdd(job.Id, 0))
+                return;
+
+            claimed = true;
+            var jobId = job.Id;
+            _ = Task.Run(async () =>
             {
-                await ProcessarJobAsync(job.Id, ct);
-            }
-            finally
-            {
+                try
+                {
+                    await ProcessarJobAsync(jobId, ct);
+                }
+                finally
+                {
+                    _emAndamento.TryRemove(jobId, out _);
+                    _semaphore.Release();
+                }
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            if (!claimed)
                 _semaphore.Release();
-            }
-        }, ct);
+        }
     }
 
     private async Task ProcessarJobAsync(string jobId, CancellationToken ct)
@@ -71,9 +108,10 @@ public class ApiJsonJobBackgroundService : BackgroundService
         var jobService = scope.ServiceProvider.GetRequiredService<IApiJsonJobService>();
         var useCase = scope.ServiceProvider.GetRequiredService<IConsultaUseCase>();
         var parser = scope.ServiceProvider.GetRequiredService<IDatajudParser>();
-        var options = scope.ServiceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<ProcessamentoOptions>>();
+        var options = scope.ServiceProvider.GetRequiredService<IOptions<ProcessamentoOptions>>().Value;
 
-        if (!await jobService.TentarMarcarComoProcessandoAsync(jobId, ct)) return;
+        if (!await jobService.TentarMarcarComoProcessandoAsync(jobId, ct))
+            return;
 
         _logger.LogInformation("Iniciando job JSON {JobId}", jobId);
 
@@ -91,10 +129,14 @@ public class ApiJsonJobBackgroundService : BackgroundService
                 _ = AtualizarProgressoAsync(jobId, cnjsProcessados);
             });
 
+            using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var timeoutMin = Math.Max(1, options.JobTimeoutMinutes);
+            jobCts.CancelAfter(TimeSpan.FromMinutes(timeoutMin));
+
             var respostasJson = await useCase.ConsultarPorCnjsAsync(
                 cnjs,
-                options.Value.Paralelismo,
-                CancellationToken.None,
+                options.Paralelismo,
+                jobCts.Token,
                 progresso);
 
             var linhas = parser.ExtrairLinhas(respostasJson);
@@ -102,10 +144,16 @@ public class ApiJsonJobBackgroundService : BackgroundService
 
             await jobService.MarcarComoConcluidoAsync(jobId, resultado, ct);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            var msg = $"Timeout do job após {options.JobTimeoutMinutes} minuto(s)";
+            _logger.LogError("Job JSON {JobId} estourou o timeout", jobId);
+            await jobService.MarcarComoErroAsync(jobId, msg, CancellationToken.None);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Erro ao processar job JSON {JobId}", jobId);
-            await jobService.MarcarComoErroAsync(jobId, ex.Message, ct);
+            await jobService.MarcarComoErroAsync(jobId, ex.Message, CancellationToken.None);
         }
     }
 

@@ -12,11 +12,12 @@ public class DataJudClient : IDataJudClient
 {
     private readonly IHttpClientFactory _http;
     private readonly IOptions<DataJudOptions> _opt;
+    private readonly IOptions<ProcessamentoOptions> _proc;
     private readonly ILogger<DataJudClient> _log;
 
-    public DataJudClient(IHttpClientFactory http, IOptions<DataJudOptions> opt, ILogger<DataJudClient> log)
+    public DataJudClient(IHttpClientFactory http, IOptions<DataJudOptions> opt, IOptions<ProcessamentoOptions> proc, ILogger<DataJudClient> log)
     {
-        _http = http; _opt = opt; _log = log;
+        _http = http; _opt = opt; _proc = proc; _log = log;
     }
 
     public async Task<IReadOnlyList<RespostaCnj>> ConsultarPorEstadoAsync(
@@ -36,6 +37,7 @@ public class DataJudClient : IDataJudClient
 
         url = url.Trim();
         var client = _http.CreateClient();
+        client.Timeout = TimeSpan.FromSeconds(Math.Max(10, _proc.Value.HttpTimeoutSeconds));
         var keyLen = _opt.Value.ApiKey?.Trim().Length ?? 0;
         _log.LogInformation("Usando ApiKey (len): {Len} para estado {Estado}", keyLen, estado);
         var respostas = new ConcurrentBag<RespostaCnj>();
