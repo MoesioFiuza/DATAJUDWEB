@@ -1,4 +1,7 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using DataWeb.Domain.Entities;
+using DataWeb.Utils;
 
 namespace DataWeb.Domain;
 
@@ -6,6 +9,8 @@ public class LinhaProcesso
 {
     public string ID_Datajud { get; set; } = "";
     public string NumeroProcesso { get; set; } = "";
+    public string Status { get; set; } = DataJudProcessoStatus.Encontrado;
+    public string Motivo { get; set; } = "";
     public string Tribunal { get; set; } = "";
     public string Grau { get; set; } = "";
     public string NivelSigilo { get; set; } = "";
@@ -29,7 +34,23 @@ public class LinhaProcesso
     public string EhMaisRecente { get; set; } = "N/A";
     public int OrdemMovimentacao { get; set; } = 0;
 
+    [JsonIgnore]
+    public bool FoiEncontrado =>
+        string.IsNullOrWhiteSpace(Status)
+        || string.Equals(Status, DataJudProcessoStatus.Encontrado, StringComparison.OrdinalIgnoreCase);
+
     public LinhaProcesso Clone() => (LinhaProcesso)MemberwiseClone();
+
+    public static LinhaProcesso Placeholder(string cnj, string status, string motivo)
+    {
+        var digits = CnjFormat.SomenteDigitos(cnj);
+        return new LinhaProcesso
+        {
+            NumeroProcesso = digits.Length == 20 ? digits : cnj.Trim(),
+            Status = status,
+            Motivo = motivo
+        };
+    }
 
     public static LinhaProcesso From(JsonElement proc, JsonElement src)
     {
@@ -40,6 +61,7 @@ public class LinhaProcesso
         {
             ID_Datajud = proc.TryGetProperty("_id", out var id) ? id.GetString() ?? "" : "",
             NumeroProcesso = GetStr(src, "numeroProcesso"),
+            Status = DataJudProcessoStatus.Encontrado,
             Tribunal = GetStr(src, "tribunal"),
             Grau = GetStr(src, "grau"),
             NivelSigilo = GetNum(src, "nivelSigilo"),
@@ -49,7 +71,7 @@ public class LinhaProcesso
             SSistema_Nome = src.TryGetProperty("sistema", out var s2) ? GetStr(s2, "nome") : "",
             FFormato_Codigo = src.TryGetProperty("formato", out var f1) ? GetNum(f1, "codigo") : "",
             FFormato_Nome = src.TryGetProperty("formato", out var f2) ? GetStr(f2, "nome") : "",
-            DataAjuizamento = FormatarData(GetStr(src, "dataAjuizamento")),
+            DataAjuizamento = CnjFormat.FormatarData(GetStr(src, "dataAjuizamento")),
             Orgao_Codigo = src.TryGetProperty("orgaoJulgador", out var o1) ? GetNum(o1, "codigo") : "",
             Orgao_Nome = src.TryGetProperty("orgaoJulgador", out var o2) ? GetStr(o2, "nome") : "",
             Orgao_Municipio_IBGE = src.TryGetProperty("orgaoJulgador", out var o3) ? GetNum(o3, "codigoMunicipioIBGE") : "",
@@ -63,7 +85,7 @@ public class LinhaProcesso
         string GetStr(JsonElement e, string p) => e.TryGetProperty(p, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
         string GetNum(JsonElement e, string p) => e.TryGetProperty(p, out var v) && v.ValueKind == JsonValueKind.Number ? v.ToString() : GetStr(e, p);
 
-        DataHoraMovimentacao = FormatarData(GetStr(mov, "dataHora"));
+        DataHoraMovimentacao = CnjFormat.FormatarData(GetStr(mov, "dataHora"));
         Movimento_Nome = GetStr(mov, "nome");
         Movimento_Codigo = GetNum(mov, "codigo");
 
@@ -119,28 +141,22 @@ public class LinhaProcesso
 
     private static string ExtrairComplementos(JsonElement mov)
     {
-        if (!mov.TryGetProperty("complementosTabelados", out var arr) || arr.ValueKind != JsonValueKind.Array) return "";
+        if (!mov.TryGetProperty("complementosTabelados", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            return "";
+
         var itens = new List<string>();
         foreach (var c in arr.EnumerateArray())
         {
-            var cod = c.TryGetProperty("codigo", out var cc) && cc.ValueKind == JsonValueKind.Number ? cc.ToString() : (c.TryGetProperty("codigo", out var cc2) ? cc2.GetString() ?? "" : "");
             var nome = c.TryGetProperty("nome", out var nn) ? (nn.GetString() ?? "") : "";
             var desc = c.TryGetProperty("descricao", out var dd) ? (dd.GetString() ?? "") : "";
-            var val = c.TryGetProperty("valor", out var vv) ? (vv.ToString()) : "";
-            itens.Add($"{cod} - {nome} ({desc}: {val})");
+            var val = "";
+            if (c.TryGetProperty("valor", out var vv))
+                val = vv.ValueKind is JsonValueKind.Number or JsonValueKind.String ? vv.ToString() : "";
+
+            var formatado = CnjFormat.FormatarComplemento(desc, nome, val);
+            if (!string.IsNullOrWhiteSpace(formatado))
+                itens.Add(formatado);
         }
         return string.Join("; ", itens);
-    }
-
-    private static string FormatarData(string s)
-    {
-        if (string.IsNullOrWhiteSpace(s)) return "";
-        try
-        {
-            if (DateTimeOffset.TryParse(s, out var dto))
-                return dto.ToLocalTime().ToString("dd/MM/yyyy HH:mm:ss");
-            return s;
-        }
-        catch { return s; }
     }
 }
